@@ -44,16 +44,35 @@ export function activate(context: vscode.ExtensionContext) {
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('opencode-web-sidebar.setPassword', async () => {
-      const username = await vscode.window.showInputBox({
-        prompt: 'Enter username for the OpenCode server',
-        value: panel!.cachedUsername || 'opencode',
+    vscode.commands.registerCommand('opencode-web-sidebar.pairServer', async (serverId?: string, pairingLink?: string) => {
+      const link = typeof pairingLink === 'string' && pairingLink ? pairingLink : await vscode.window.showInputBox({
+        title: 'Pair with OpenCode Server',
+        prompt: 'On the server\'s computer, run "opencode pair" and paste one of the links it prints. Links last 5 minutes and work once.',
+        placeHolder: 'http://192.168.1.10:4096/auth/connect/…',
         ignoreFocusOut: true,
       });
-      if (username === undefined) {return;}
+      if (!link) {return;}
+      await panel!.pairWithLink(typeof serverId === 'string' ? serverId : panel!.activeServerId, link);
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('opencode-web-sidebar.setPassword', async () => {
+      // v2 only accepts the username "opencode".
+      let username: string | undefined = 'opencode';
+      if (panel!.activeServerVersion === 'v1') {
+        username = await vscode.window.showInputBox({
+          prompt: 'Enter username for the OpenCode server',
+          value: panel!.cachedUsername || 'opencode',
+          ignoreFocusOut: true,
+        });
+        if (username === undefined) {return;}
+      }
 
       const password = await vscode.window.showInputBox({
-        prompt: 'Enter password for the OpenCode server',
+        prompt: panel!.activeServerVersion === 'v2'
+          ? 'Enter the OpenCode server password (shown as "server password" when it starts)'
+          : 'Enter password for the OpenCode server',
         password: true,
         ignoreFocusOut: true,
       });

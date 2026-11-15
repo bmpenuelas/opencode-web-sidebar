@@ -1,8 +1,8 @@
 {
   "name": "opencode-web-sidebar",
   "displayName": "OpenCode Sidebar GUI",
-  "description": "OpenCode web-UI in the sidebar panel - connects to your web server or starts a new one, adds narrow UI adaptations, multi-server management...",
-  "version": "0.21.0",
+  "description": "OpenCode web-UI in the sidebar panel - connects to your opencode server or starts a new one, adds narrow UI adaptations, multi-server management...",
+  "version": "2.1.0",
   "license": "MIT",
   "publisher": "bmpenuelas",
   "homepage": "https://github.com/bmpenuelas/opencode-web-sidebar",
@@ -24,6 +24,7 @@
   "activationEvents": [
     "onStartupFinished",
     "onCommand:opencode-web-sidebar.openPanel",
+    "onCommand:opencode-web-sidebar.pairServer",
     "onCommand:opencode-web-sidebar.setPassword",
     "onCommand:opencode-web-sidebar.clearPassword",
     "onCommand:opencode-web-sidebar.startServer",
@@ -72,6 +73,11 @@
       {
         "command": "opencode-web-sidebar.openFile",
         "title": "Open File",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode-web-sidebar.pairServer",
+        "title": "Pair with OpenCode Server",
         "category": "OpenCode"
       },
       {
@@ -147,7 +153,8 @@
               "label": "Local Server",
               "isWsl": false,
               "isDefault": true,
-              "serverCommand": "opencode web --port 4096"
+              "serverCommand": "opencode serve --port 4096",
+              "serverVersion": "v2"
             }
           ],
           "items": {
@@ -175,7 +182,7 @@
               },
               "serverCommand": {
                 "type": "string",
-                "description": "Command to start the server locally"
+                "description": "Command to start the server locally. v2: \"opencode serve --port 4096\" (the extension picks up the password it prints). v1: \"opencode web --port 4096\"."
               },
               "username": {
                 "type": "string",
@@ -183,7 +190,23 @@
               },
               "authEnabled": {
                 "type": "boolean",
-                "description": "Enable authentication fields"
+                "description": "Enable authentication fields (v1 servers; v2 servers always sign in)"
+              },
+              "serverVersion": {
+                "type": "string",
+                "enum": [
+                  "v2",
+                  "v1"
+                ],
+                "enumDescriptions": [
+                  "OpenCode v2: sign in with a link from \"opencode pair\" or the server password",
+                  "OpenCode v1 (legacy): username and password"
+                ],
+                "description": "OpenCode version the server runs. Servers saved before v2 support count as v1."
+              },
+              "paired": {
+                "type": "boolean",
+                "description": "Set by the extension when the server was paired with a link from \"opencode pair\""
               }
             },
             "required": [
@@ -211,7 +234,7 @@
         "opencode-web-sidebar.serverCommand": {
           "type": "string",
           "default": "opencode web --port 4096",
-          "description": "Command to start the OpenCode web server (deprecated: use per-server serverCommand instead)"
+          "description": "Command to start an OpenCode v1 web server (deprecated: use per-server serverCommand instead; v2 servers default to \"opencode serve --port 4096\")"
         },
         "opencode-web-sidebar.workspacePathStyle": {
           "type": "string",
@@ -235,7 +258,7 @@
     "watch": "tsc -watch -p ./",
     "lint": "eslint src",
     "pretest": "npm run compile && npm run lint",
-    "test": "node --test out/WorkspaceNavigation.test.js out/OpenCodeProjectBootstrap.test.js",
+    "test": "node --test out/WorkspaceNavigation.test.js out/OpenCodeProjectBootstrap.test.js out/Pairing.test.js",
     "publish:marketplace": "vsce package && vsce publish",
     "publish:openvsx": "bash -c \"read -p 'Enter packaged filename: ' filename && read -sp 'Enter openvsx token: ' token && echo && npx ovsx publish \\\"$filename\\\" -p \\\"$token\\\"\"",
     "publish": "npm version minor --no-git-tag-version && npm run publish:marketplace && npm run publish:openvsx"

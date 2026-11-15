@@ -4,7 +4,7 @@ Renders your [OpenCode](https://opencode.ai) web UI right inside VS Code's sideb
 
 💫 Now automatically opens a new session in your working project folder when the sidebar initializes!
 
-Works with both the **new** and old OpenCode Web UI. Also available on [Android](https://play.google.com/store/apps/details?id=com.logicedge.opencodemobile) and [iOS](https://apps.apple.com/app/id6787161501) for coding away from your computer:
+Works with both **OpenCode v2** and v1. Supports pairing link and server password. Also available on [Android](https://play.google.com/store/apps/details?id=com.logicedge.opencodemobile) and [iOS](https://apps.apple.com/app/id6787161501) for coding away from your computer:
 
 [![install Android](media/install_google_play_color_light.png)](https://play.google.com/store/apps/details?id=com.logicedge.opencodemobile) [![install iOS](media/install_app_store_color_light.png)](https://apps.apple.com/app/id6787161501)
 
@@ -16,11 +16,12 @@ Works with both the **new** and old OpenCode Web UI. Also available on [Android]
 - 🛠️ **Multi-server support** — both local (can start the local server for you) and remote servers can be added and you can swtich between them
 - 💉 **Fixes for narrow display (sidebar)** — auto-hides the sessions list when clicking one
 - 🔔 **Status bar indicator** — shows connection state at a glance
-- 🚀 **Start/Stop server** — click a button to run `opencode web` if the server is not running; stop it when done
+- 🔗 **Pairing** — sign in to an OpenCode v2 server with a one-time link from `opencode pair`; the session renews itself
+- 🚀 **Start/Stop server** — click a button to run `opencode serve` (v2) or `opencode web` (v1) if the server is not running, and sign in to it automatically; stop it when done
 - 🔃 **Auto-reconnect** — automatically retries when the server is unreachable (with Cancel button)
 - 🎨 **Theme sync** — follows VS Code's light/dark mode automatically
 - 🔑 **Password support** — credentials stored securely in your OS keychain via VS Code SecretStorage
-- 🔐 **Env var fallback** — reads `OPENCODE_SERVER_PASSWORD` if no password is stored
+- 🔐 **Env var fallback** — reads `OPENCODE_PASSWORD` (v2) or `OPENCODE_SERVER_PASSWORD` if no password is stored
 - 📁 **Open files** — open files in VS Code directly from the webview
 - 🌐 **Proxy** — local proxy strips frame-blocking headers for seamless iframe embedding and prevents losing the cursor focus while typing in files
 - 📍 **Workspace routing** — registers and opens the current VS Code folder through OpenCode's project URL, including folders never opened in the new web UI, and starts a fresh draft when the sidebar initializes or the workspace changes
@@ -30,22 +31,36 @@ Works with both the **new** and old OpenCode Web UI. Also available on [Android]
 
 ❌ This extension does not include or install `opencode` ➡️ You need to have `opencode` already installed and configured.
 
-- If you want to start the `opencode web server` yourself this extension will connect to it automatically ➡️ Start the opencode web server in your preferred location (Local/LAN, Mac/Linux/Windows/WSL...), open the **OpenCode Sidebar** and it will connect to your server (you can customize the URL, user and password in the extension **Settings**).
-- This extension can also start the web server for you on this machine ➡️ Click **Start OpenCode Web Server**. It will start it only once and other windows can reuse the same web server.
+- This extension can start the server for you on this machine ➡️ Click **Start & Connect** on the local server (or run **Start OpenCode Web Server**). For OpenCode v2 it runs `opencode serve --port 4096` and signs in with the password the server prints. It starts it only once and other windows can reuse it.
+- To use a server you start yourself, anywhere (Local/LAN, Mac/Linux/Windows/WSL...), add it under **Servers** and sign in as described below.
 
-<br/>
+### OpenCode v2 (default)
 
-To start the web server:
+On the server's computer:
+
+1. Let other devices reach it (only needed once, and only for servers on another machine or in WSL): `opencode service set hostname 0.0.0.0`
+2. Show pairing links: `opencode pair` (this also starts OpenCode's background service)
+3. In the sidebar, open **Servers**, paste one of the links into **Pairing link**, and click **SAVE**. Or run **OpenCode: Pair with OpenCode Server** from the Command Palette.
+
+Pairing links last 5 minutes and work once. The session they give lasts 30 days, and the extension renews it while you use it. The link also fills in the server's address.
+
+You can also start a server with `opencode serve --hostname 0.0.0.0 --port 4096` and enter the `server password` it prints instead of pairing. The username is always `opencode`.
+
+ℹ️ If the link points at an address this machine can't reach (for example the internal address of WSL or Docker), choose it yourself: `opencode pair --url http://your-address:port`.
+
+### OpenCode v1 (legacy)
+
+Turn on **OpenCode v1** for the server in **Servers**. Servers you set up before v2 support stay v1.
 
 `opencode web --port 4096` To start the web server for your machine only.
 
 `opencode serve --hostname 0.0.0.0 --port 4096` To start the web server and make it reachable in your whole LAN.
 
-ℹ️ If you run the web server on WSL or Linux, and run the extension on Windows, you need to enable path conversion via the `opencode-web-sidebar.workspacePathStyle` setting (set it to **WSL / Linux**).
-
 <br/>
 
-For more opencode web server config info see the official docs for [OpenCode Web](https://opencode.ai/docs/web/).
+ℹ️ If you run the server on WSL or Linux, and run the extension on Windows, turn on **is WSL / Linux** for that server so workspace paths are converted.
+
+For more server config info see the official docs for [OpenCode Web](https://opencode.ai/docs/web/).
 
 ## Commands
 
@@ -56,7 +71,8 @@ All commands are available via the Command Palette (`Ctrl+Shift+P`).
 | `OpenCode: Toggle Panel` | Open or close the sidebar panel |
 | `OpenCode: Focus Panel` | Bring the sidebar panel into focus |
 | `OpenCode: Close Panel` | Close the sidebar panel |
-| `OpenCode: Set Server Password` | Store username and password for password-protected servers |
+| `OpenCode: Pair with OpenCode Server` | Paste a link from `opencode pair` to sign in to an OpenCode v2 server |
+| `OpenCode: Set Server Password` | Store the server password (and username, for v1 servers) |
 | `OpenCode: Clear Server Password` | Remove stored credentials from the OS keychain |
 | `OpenCode: Start OpenCode Web Server` | Start the web server process (hidden if server is already running) |
 | `OpenCode: Stop OpenCode Web Server` | Stop the server process (only shown if the extension started it) |
@@ -67,12 +83,13 @@ All commands are available via the Command Palette (`Ctrl+Shift+P`).
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `opencode-web-sidebar.url` | `http://localhost:4096` | URL of the OpenCode web UI to embed |
+| `opencode-web-sidebar.servers` | a v2 local server | Your servers. Each has `url`, `label`, `serverVersion` (`v2` or `v1`), `isWsl`, `serverCommand`, and more. Easier to edit under **Servers** in the panel |
+| `opencode-web-sidebar.url` | `http://localhost:4096` | URL of the OpenCode web UI to embed (deprecated: use the servers list) |
 | `opencode-web-sidebar.hideButton` | `false` | Hide the OpenCode icon from the editor title bar |
 | `opencode-web-sidebar.autoReconnect` | `true` | Automatically retry when the server is unreachable |
 | `opencode-web-sidebar.maxReconnectAttempts` | `0` | Maximum reconnection attempts (0 = unlimited) |
-| `opencode-web-sidebar.serverCommand` | `opencode web --port 4096` | Shell command to start the server (split by whitespace) |
-| `opencode-web-sidebar.workspacePathStyle` | `none` | Path translation mode for workspace folder: `Do not translate` (pass raw path), `WSL / Linux` (convert `C:\...` to `/mnt/c/...` for WSL/Linux servers) |
+| `opencode-web-sidebar.serverCommand` | `opencode web --port 4096` | Shell command to start a v1 server (split by whitespace; deprecated: set `serverCommand` per server). v2 servers default to `opencode serve --port 4096` |
+| `opencode-web-sidebar.workspacePathStyle` | `none` | Path translation mode for workspace folder (deprecated: use **is WSL / Linux** per server): `Do not translate` (pass raw path), `WSL / Linux` (convert `C:\...` to `/mnt/c/...` for WSL/Linux servers) |
 
 ## Panel controls
 
@@ -90,19 +107,27 @@ The **panel title bar** (VS Code's built-in webview header) has a gear icon that
 | State | What you see |
 |-------|-------------|
 | Connected | Green dot, iframe loads your OpenCode UI |
-| Password Required | Amber dot, lock icon + "Login" button in the panel |
+| Pairing Required | Amber dot, steps to run `opencode pair` + "Paste Pairing Link" button (v2 servers) |
+| Password Required | Amber dot, lock icon + "Login" button in the panel (v1 servers) |
+| Wrong Server Version | Amber dot, the server is v1 but set up as v2 (or the other way round), with a button to switch |
 | Disconnected | Red dot, "Start OpenCode Web Server" + "Settings" buttons |
 | Starting... | Amber dot, spinner while the server process starts |
 | Reconnecting... | Red dot, reconnection attempts with exponential backoff (1s → 2s → 4s → ... → 30s max); click **Cancel** to stop retrying |
 
 ### Authentication
 
-If your OpenCode server is password-protected:
+OpenCode v2 servers always need you to sign in:
+
+- Pair: run `opencode pair` on the server's computer, then run **`OpenCode: Pair with OpenCode Server`** (or use the **Pairing link** field under **Servers**) and paste a link.
+- Or use the server password: run **`OpenCode: Set Server Password`**. The username is always `opencode`.
+- When the extension starts `opencode serve` itself, it signs in with the password the server prints.
+
+OpenCode v1 servers that are password-protected:
 
 - Run **`OpenCode: Set Server Password`** from the Command Palette.
 - Enter the username (defaults to `opencode`) and password.
-- Credentials are stored in your OS keychain via VS Code SecretStorage.
-- Alternatively, set the `OPENCODE_SERVER_PASSWORD` environment variable and the extension will pick it up automatically.
+
+Sessions and passwords are stored in your OS keychain via VS Code SecretStorage. Alternatively, set the `OPENCODE_PASSWORD` (v2) or `OPENCODE_SERVER_PASSWORD` environment variable and the extension will pick it up automatically.
 
 ## Contributing
 

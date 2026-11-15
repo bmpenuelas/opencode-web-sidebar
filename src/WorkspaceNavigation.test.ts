@@ -52,6 +52,21 @@ test('tracks ordinary navigation after workspace launch completes', () => {
   strictEqual(decision.completesWorkspaceLaunch, false);
 });
 
+test('opens a v2 workspace through the home URL, since v2 has no folder route', () => {
+  strictEqual(getWorkspaceSessionPath('C:\\Users\\demo', 'v2'), '/?ocWorkspace=QzpcVXNlcnNcZGVtbw');
+  strictEqual(getWorkspaceSessionPath('', 'v2'), '');
+});
+
+test('lets v2 sit on its home page while the bootstrap prepares the draft', () => {
+  const route = '/?ocWorkspace=QzpcV29ya3NwYWNl';
+  const home = decideTrackedIframePath('/', true, route);
+  strictEqual(home.accept, true);
+  strictEqual(home.completesWorkspaceLaunch, false);
+  strictEqual(decideTrackedIframePath(route, true, route).completesWorkspaceLaunch, false);
+  strictEqual(decideTrackedIframePath('/new-session?draftId=d1', true, route).completesWorkspaceLaunch, true);
+  strictEqual(decideTrackedIframePath('/settings', true, route).accept, false);
+});
+
 test('rejects absolute and protocol-relative iframe paths', () => {
   strictEqual(decideTrackedIframePath('https://example.com/', false, '').accept, false);
   strictEqual(decideTrackedIframePath('//example.com/', false, '').accept, false);

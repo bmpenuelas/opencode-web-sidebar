@@ -2,11 +2,41 @@ import * as vscode from 'vscode';
 import { spawn, type ChildProcess } from 'child_process';
 import { getOrCreateProxy } from './ProxyServer';
 import {
+  checkV2Health,
+  looksLikeV2HealthResponse,
+  parsePairingLink,
+  parseServePassword,
+  redeemPairingLink,
+  renewSession,
+  shouldRenewSession,
+  V2_USERNAME,
+  type ServerVersion,
+} from './Pairing';
+import {
   decideTrackedIframePath,
   getWorkspaceSessionPath,
 } from './WorkspaceNavigation';
 
 const HEALTH_CHECK_TIMEOUT_MS = 3000;
+const V1_SERVER_COMMAND = 'opencode web --port 4096';
+const V2_SERVER_COMMAND = 'opencode serve --port 4096';
+const DEFAULT_LOCAL_URL = 'http://localhost:4096';
+
+/** Servers saved before v2 support have no version and were v1. */
+function versionOf(server: { serverVersion?: ServerVersion } | undefined): ServerVersion {
+  return server?.serverVersion === 'v2' ? 'v2' : 'v1';
+}
+
+/**
+ * The start command for a server switching to `version`. The other version's
+ * default would fail ("opencode web" is gone in v2), so it becomes this one's;
+ * a command the user wrote stays as it is.
+ */
+function commandForVersion(command: string | undefined, version: ServerVersion): string | undefined {
+  if (version === 'v2' && command === V1_SERVER_COMMAND) { return V2_SERVER_COMMAND; }
+  if (version === 'v1' && command === V2_SERVER_COMMAND) { return V1_SERVER_COMMAND; }
+  return command;
+}
 const PROXY_START_TIMEOUT_MS = 4000;
 const CONNECTION_RECHECK_TIMEOUT_MS = 6000;
 
@@ -44,7 +74,7 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
   }
 }
 
-type ConnectionState = 'checking' | 'disconnected' | 'auth-required' | 'connected' | 'starting';
+type ConnectionState = 'checking' | 'disconnected' | 'auth-required' | 'connected' | 'starting' | 'incompatible';
 
 interface ServerConfig {
   id: string;
@@ -55,6 +85,10 @@ interface ServerConfig {
   serverCommand?: string;
   username?: string;
   authEnabled?: boolean;
+  /** Missing on servers saved before v2 support, which are v1. */
+  serverVersion?: ServerVersion;
+  /** The stored secret is a session token from a pairing link, not a typed password. */
+  paired?: boolean;
 }
 
 export class OpenCodePanel implements vscode.WebviewViewProvider {
@@ -79,6 +113,8 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
   private _serverStatuses = new Map<string, ConnectionState | 'unknown'>();
   private _allServersPollTimer: ReturnType<typeof setInterval> | undefined;
   private _isFormEditing = false;
+  /** The one server card open for editing in the Servers list, or '' when all are closed. */
+  private _expandedServerId = '';
   private _pollInFlight: Promise<void> | undefined;
   private _proxyOperationId = 0;
   private _proxyPort: number | undefined;
@@ -135,8 +171,8 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       }
     }
 
-    const oldUrl = config.get<string>('url', 'http://localhost:4096');
-    const oldCmd = config.get<string>('serverCommand', 'opencode web --port 4096');
+    const oldUrl = config.get<string>('url', DEFAULT_LOCAL_URL);
+    const oldCmd = config.get<string>('serverCommand', V1_SERVER_COMMAND);
     const oldWsl = config.get<'none' | 'wsl'>('workspacePathStyle', 'none');
 
     let servers: ServerConfig[] = [];
@@ -144,10 +180,20 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
     const oldUsername = await this._secrets.get('opencode-web-sidebar.username') || '';
     const oldPassword = await this._secrets.get('opencode-web-sidebar.password') || '';
 
-    this.log(`Migrating from old single-server config (url=${oldUrl})`);
+    // Old single-server settings mean this was set up for OpenCode v1. A fresh
+    // install has none, and gets a v2 local server.
+    const isSet = (key: string) => {
+      const value = config.inspect(key);
+      return value?.globalValue !== undefined || value?.workspaceValue !== undefined
+        || value?.workspaceFolderValue !== undefined;
+    };
+    const fromV1 = isSet('url') || isSet('serverCommand') || isSet('workspacePathStyle')
+      || !!(oldUsername || oldPassword);
+
+    this.log(`Migrating from old single-server config (url=${oldUrl}, ${fromV1 ? 'v1' : 'fresh install, v2'})`);
 
     const localId = 'default';
-    servers.push({
+    servers.push(fromV1 ? {
       id: localId,
       url: oldUrl,
       label: 'Local Server',
@@ -156,6 +202,17 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       isDefault: true,
       serverCommand: oldCmd,
       authEnabled: !!(oldUsername || oldPassword),
+      serverVersion: 'v1',
+    } : {
+      id: localId,
+      url: DEFAULT_LOCAL_URL,
+      label: 'Local Server',
+      username: V2_USERNAME,
+      isWsl: false,
+      isDefault: true,
+      serverCommand: V2_SERVER_COMMAND,
+      authEnabled: true,
+      serverVersion: 'v2',
     });
 
     if (oldPassword) {
@@ -203,12 +260,15 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
 
   private loadCredentialsForActive(): void {
     const active = this.getActiveServer();
-    this._cachedUsername = active?.username || '';
+    const isV2 = versionOf(active) === 'v2';
+    this._cachedUsername = isV2 ? V2_USERNAME : active?.username || '';
     this._cachedPassword = this._passwordsCache.get(this._activeServerId) || '';
     this._usingEnvPassword = false;
-    if (!this._cachedPassword && process.env.OPENCODE_SERVER_PASSWORD) {
-      this.log('Using OPENCODE_SERVER_PASSWORD env var');
-      this._cachedPassword = process.env.OPENCODE_SERVER_PASSWORD;
+    // v2 reads OPENCODE_PASSWORD, and still accepts v1's OPENCODE_SERVER_PASSWORD.
+    const envPassword = (isV2 ? process.env.OPENCODE_PASSWORD : undefined) || process.env.OPENCODE_SERVER_PASSWORD;
+    if (!this._cachedPassword && envPassword) {
+      this.log(`Using ${process.env.OPENCODE_PASSWORD && isV2 ? 'OPENCODE_PASSWORD' : 'OPENCODE_SERVER_PASSWORD'} env var`);
+      this._cachedPassword = envPassword;
       this._usingEnvPassword = true;
       if (!this._cachedUsername) {
         this._cachedUsername = 'opencode';
@@ -236,12 +296,14 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
     if (this._connectionState === 'connected') { dotClass += ' connected'; statusLabel = 'Connected'; }
     else if (this._connectionState === 'checking') { dotClass += ' pulse'; statusLabel = 'Connecting...'; }
     else if (this._connectionState === 'starting') { dotClass += ' pulse'; statusLabel = 'Starting...'; }
-    else if (this._connectionState === 'auth-required') { dotClass += ' auth'; statusLabel = 'Password required'; }
+    else if (this._connectionState === 'auth-required') { dotClass += ' auth'; statusLabel = versionOf(server) === 'v2' ? 'Pairing required' : 'Password required'; }
+    else if (this._connectionState === 'incompatible') { dotClass += ' auth'; statusLabel = 'Wrong server version'; }
     else if (this._isReconnecting) { dotClass += ' pulse'; statusLabel = 'Reconnecting...'; }
     else { dotClass += ' disconnected'; statusLabel = 'Disconnected'; }
 
     const label = escapeAttr(server.label || server.url);
     const url = escapeAttr(server.url);
+    const versionBadge = versionOf(server) === 'v1' ? ' <span class="badge badge-outline">v1</span>' : '';
 
     return `<div class="card" style="cursor:pointer;width:100%;max-width:400px" onclick="selectServer()">
       <div class="card-header">
@@ -249,7 +311,7 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
           <span>${label}</span>
           <span class="${dotClass}"></span>
         </div>
-        <div class="card-description">${url}</div>
+        <div class="card-description">${url}${versionBadge}</div>
       </div>
       <div class="card-content" style="flex-direction:row;justify-content:space-between;align-items:center;padding-top:2px">
         <span style="font-size:11px;color:var(--muted-foreground)">${statusLabel}</span>
@@ -284,6 +346,107 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       await this.pollOnce();
     }
     this.sendStateUpdate();
+  }
+
+  /**
+   * Redeems a link from `opencode pair` and saves its session token as the server's
+   * secret. The link also says where the server is, so it replaces the URL. Without
+   * a server id, the link adds a new server.
+   */
+  async pairWithLink(serverId: string | undefined, value: string): Promise<boolean> {
+    const link = parsePairingLink(value);
+    if (!link) {
+      vscode.window.showErrorMessage('That is not a pairing link. Run "opencode pair" on the server\'s computer and copy one of the links it prints.');
+      return false;
+    }
+
+    this.log(`Pairing with ${link.urls.join(', ')}`);
+    const result = await redeemPairingLink(link);
+    if (result.type === 'expired') {
+      vscode.window.showErrorMessage('This pairing link has expired or was already used. Run "opencode pair" again for a new one.');
+      return false;
+    }
+    if (result.type === 'unreachable') {
+      const hosts = link.urls.map(url => new URL(url).host).join(', ');
+      vscode.window.showErrorMessage(`Could not reach ${hosts} from here. If OpenCode runs in WSL or Docker, or this machine reaches it under another address, run "opencode pair --url http://address:port" and use that link.`);
+      return false;
+    }
+
+    let server = serverId ? this._servers.find(s => s.id === serverId) : undefined;
+    if (!server) {
+      server = this.createServer({ url: result.baseUrl });
+      this._servers.push(server);
+    }
+    server.url = result.baseUrl;
+    server.serverVersion = 'v2';
+    server.paired = true;
+    server.authEnabled = true;
+    server.username = V2_USERNAME;
+    const pending = this._pendingChanges.get(server.id);
+    if (pending) {
+      delete pending.url;
+      delete pending.password;
+      delete pending.serverVersion;
+      delete pending.pairingLink;
+    }
+    await this.persistServers();
+    this.log(`Paired server ${server.id} at ${result.baseUrl}`);
+
+    const label = server.label || result.baseUrl;
+    await this.saveServerPassword(server.id, result.token);
+    if (server.id === this._activeServerId) {
+      this.prepareWorkspaceLaunch(true);
+      await this.recheckConnection({ showChecking: true });
+    } else if (!this.getActiveServer()) {
+      // Nothing was connected, so connect to the server just paired.
+      await this.switchToServer(server.id);
+    }
+    vscode.window.showInformationMessage(`Paired with ${label}.`);
+    return true;
+  }
+
+  private async setServerVersion(serverId: string, version: ServerVersion): Promise<void> {
+    const server = this._servers.find(s => s.id === serverId);
+    if (!server) { return; }
+    server.serverVersion = version;
+    server.serverCommand = commandForVersion(server.serverCommand, version);
+    if (version === 'v2') {
+      server.username = V2_USERNAME;
+      server.authEnabled = true;
+    } else {
+      // A pairing token means nothing to a v1 server.
+      server.paired = false;
+    }
+    const pending = this._pendingChanges.get(serverId);
+    if (pending) { delete pending.serverVersion; }
+    await this.persistServers();
+    if (serverId === this._activeServerId) {
+      this.loadCredentialsForActive();
+      this.prepareWorkspaceLaunch(true);
+      await this.stopProxy();
+      await this.recheckConnection({ showChecking: true });
+    } else {
+      this.sendStateUpdate();
+    }
+  }
+
+  /** Renews a paired server's session once it is in the second half of its 30 days. */
+  private async renewSessionIfDue(): Promise<void> {
+    const server = this.getActiveServer();
+    const token = this._cachedPassword;
+    if (!server?.paired || versionOf(server) !== 'v2' || this._usingEnvPassword || !shouldRenewSession(token)) {
+      return;
+    }
+    const renewed = await renewSession(server.url, token, HEALTH_CHECK_TIMEOUT_MS);
+    if (!renewed || server.id !== this._activeServerId) {
+      if (!renewed) { this.log('Session renewal failed; keeping the current session'); }
+      return;
+    }
+    this.log('Renewed the pairing session');
+    await this._secrets.store(`opencode-web-sidebar.server.${server.id}.password`, renewed);
+    this._passwordsCache.set(server.id, renewed);
+    this._cachedPassword = renewed;
+    await this.startProxy();
   }
 
   private async persistServers(): Promise<void> {
@@ -405,23 +568,47 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
     }
   }
 
-  private async addServer(config: { url: string; label?: string; isWsl?: boolean }): Promise<void> {
+  private createServer(config: { url: string; label?: string; isWsl?: boolean }): ServerConfig {
     const id = `srv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const count = this._servers.filter(s => s.id !== 'default').length + 1;
-    this._servers.push({
+    return {
       id,
       url: config.url,
       label: config.label || `Server #${count}`,
-      authEnabled: false,
+      authEnabled: true,
+      username: V2_USERNAME,
       isWsl: config.isWsl || false,
       isDefault: false,
-    });
+      serverVersion: 'v2',
+    };
+  }
+
+  private async addServer(config: { url: string; label?: string; isWsl?: boolean }): Promise<void> {
+    const server = this.createServer(config);
+    this._servers.push(server);
+    // A new server needs setting up, so it opens ready to edit.
+    this._expandedServerId = server.id;
     await this.persistServers();
     this.sendStateUpdate();
   }
 
+  get activeServerVersion(): ServerVersion {
+    return versionOf(this.getActiveServer());
+  }
+
+  get activeServerId(): string | undefined {
+    return this.getActiveServer()?.id;
+  }
+
   async saveCredentials(username: string, password: string): Promise<void> {
-    await this.updateServerConfig(this._activeServerId, 'username', username);
+    const server = this.getActiveServer();
+    if (server && versionOf(server) === 'v2') {
+      // A typed password replaces any pairing session.
+      server.paired = false;
+      await this.persistServers();
+    } else {
+      await this.updateServerConfig(this._activeServerId, 'username', username);
+    }
     await this.saveServerPassword(this._activeServerId, password);
   }
 
@@ -459,6 +646,14 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
         case 'setPassword':
           vscode.commands.executeCommand('opencode-web-sidebar.setPassword');
           break;
+        case 'pairServer':
+          vscode.commands.executeCommand('opencode-web-sidebar.pairServer', msg.serverId);
+          break;
+        case 'setServerVersion':
+          if (msg.serverId && (msg.version === 'v1' || msg.version === 'v2')) {
+            await this.setServerVersion(msg.serverId, msg.version);
+          }
+          break;
         case 'refresh':
           await this.recheckConnection({ showChecking: true, reloadIframe: true });
           break;
@@ -473,6 +668,7 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
           break;
         case 'selectServer':
           this._showServerSelector = !this._showServerSelector;
+          this._expandedServerId = '';
           if (this._showServerSelector) {
             this.pollAllServers();
             this._allServersPollTimer = setInterval(() => this.pollAllServers(), 5000);
@@ -511,7 +707,7 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
             if (gen !== this._serverGeneration) break;
             const state = proxyReady ? await this.checkHealth() : 'disconnected';
             if (gen !== this._serverGeneration) break;
-            if (state === 'connected' || state === 'auth-required') {
+            if (state === 'connected' || state === 'auth-required' || state === 'incompatible') {
               this._connectionState = state;
               this._startedByUs = false;
               vscode.commands.executeCommand('setContext', 'opencode-web-sidebar.startedByUs', false);
@@ -549,6 +745,22 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
         case 'addServer':
           await this.addServer(msg.config);
           break;
+        case 'editServer':
+          // Only one card is open at a time; the open card's button closes it.
+          this._expandedServerId = msg.serverId && msg.serverId !== this._expandedServerId ? msg.serverId : '';
+          this.sendStateUpdate();
+          break;
+        case 'saveServer':
+          if (msg.serverId) {
+            await this.commitPendingChanges(msg.serverId);
+            // A change that could not be saved (such as a pairing link that failed)
+            // stays pending, so keep its card open to fix it.
+            if (!this._pendingChanges.has(msg.serverId) && this._expandedServerId === msg.serverId) {
+              this._expandedServerId = '';
+            }
+            this.sendStateUpdate();
+          }
+          break;
         case 'formEditing':
           this._isFormEditing = msg.editing;
           break;
@@ -557,7 +769,9 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
             const existing = this._pendingChanges.get(msg.serverId) || {};
             existing[msg.key] = msg.value;
             this._pendingChanges.set(msg.serverId, existing);
-            if (!this._isFormEditing) {
+            // These switches change which fields the card shows, so redraw it at once.
+            // Text fields commit on blur, before a switch takes the click.
+            if (!this._isFormEditing || msg.key === 'serverVersion' || msg.key === 'authEnabled') {
               this.sendStateUpdate();
             }
           }
@@ -668,7 +882,11 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
             return 'disconnected';
           }
         }
-        return await this.checkHealth();
+        const health = await this.checkHealth();
+        if (health === 'connected') {
+          await this.renewSessionIfDue();
+        }
+        return health;
       })(), CONNECTION_RECHECK_TIMEOUT_MS, 'connection recheck');
     } catch (err) {
       this.log(`Connection recheck failed: ${err}`);
@@ -742,8 +960,11 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
 
   private getServerCommand(): string {
     const active = this.getActiveServer();
-    if (active?.serverCommand) return active.serverCommand;
-    return vscode.workspace.getConfiguration('opencode-web-sidebar').get('serverCommand', 'opencode web --port 4096');
+    // Also repairs servers switched to v2 before the command followed the version.
+    if (active?.serverCommand) return commandForVersion(active.serverCommand, versionOf(active)) ?? '';
+    // "opencode web" is gone in v2, so the old fallback setting only suits v1 servers.
+    if (versionOf(active) === 'v2') return V2_SERVER_COMMAND;
+    return vscode.workspace.getConfiguration('opencode-web-sidebar').get('serverCommand', V1_SERVER_COMMAND);
   }
 
   private getWorkspaceStyle(): 'none' | 'wsl' {
@@ -781,7 +1002,7 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       return false;
     }
     this._workspaceFolder = workspaceFolder;
-    this._workspaceLaunchPath = getWorkspaceSessionPath(workspaceFolder);
+    this._workspaceLaunchPath = getWorkspaceSessionPath(workspaceFolder, versionOf(this.getActiveServer()));
     this._workspaceLaunchPending = !!this._workspaceLaunchPath;
     this._savedIframePath = '';
     this._iframeNeedsNavigation = true;
@@ -834,7 +1055,10 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       statusText = 'Connected';
     } else if (this._connectionState === 'auth-required') {
       statusColor = '#e5c07b';
-      statusText = 'Password Required';
+      statusText = versionOf(this.getActiveServer()) === 'v2' ? 'Pairing Required' : 'Password Required';
+    } else if (this._connectionState === 'incompatible') {
+      statusColor = '#e5c07b';
+      statusText = 'Wrong Server Version';
     } else {
       statusColor = '#e06c75';
       statusText = 'Disconnected';
@@ -861,12 +1085,11 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       ) : this._connectionState === 'starting' ? (
         '<div class="spinner"></div>' +
         '<span>Starting OpenCode server...</span>'
-      ) : this._connectionState === 'auth-required' ? (
-        '<div class="lock-icon">🔒</div>' +
-        '<span>Server is online but password protected</span>' +
-        '<div class="btn-row"><button class="btn btn-default" onclick="setPassword()">Login with Username &amp; Password</button></div>'
-      ) : this._connectionState === 'disconnected' ? (
+      ) : this._connectionState === 'auth-required' ? this.renderSignInPrompt()
+        : this._connectionState === 'incompatible' ? this.renderVersionMismatch()
+        : this._connectionState === 'disconnected' ? (
         '<span>OpenCode server is not reachable</span>' +
+        this.renderStartHint() +
         '<div class="btn-row"><button class="btn btn-default" onclick="selectServer()">Servers</button>' +
         '<button class="btn btn-outline" onclick="openSettings()">Settings</button></div>'
       ) : '';
@@ -898,6 +1121,46 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       : '';
 
     return { statusColor, statusText, statusBarStop, overlayContent, overlayHidden, showIframe, iframeUrl };
+  }
+
+  private renderSignInPrompt(): string {
+    if (versionOf(this.getActiveServer()) === 'v1') {
+      return '<div class="lock-icon">🔒</div>' +
+        '<span>Server is online but password protected</span>' +
+        '<div class="btn-row"><button class="btn btn-default" onclick="setPassword()">Login with Username &amp; Password</button></div>';
+    }
+    const retry = this._cachedPassword && !this._usingEnvPassword
+      ? '<span class="hint">The saved sign-in no longer works. Pair again.</span>'
+      : '';
+    return '<div class="lock-icon">🔒</div>' +
+      '<span>Pair with this OpenCode v2 server</span>' +
+      retry +
+      '<ol class="steps">' +
+      '<li>On the server\'s computer, run <code>opencode pair</code>.</li>' +
+      '<li>Paste one of the links it prints. Links last 5 minutes.</li>' +
+      '</ol>' +
+      '<div class="btn-row"><button class="btn btn-default" onclick="pairServer()">Paste Pairing Link</button>' +
+      '<button class="btn btn-outline" onclick="setPassword()">Use Password</button></div>';
+  }
+
+  private renderVersionMismatch(): string {
+    const server = this.getActiveServer();
+    const serverIdJs = escapeJsString(server?.id || '');
+    if (versionOf(server) === 'v1') {
+      return '<span>This server runs OpenCode v2, but it is set up as a v1 server.</span>' +
+        `<div class="btn-row"><button class="btn btn-default" onclick="setServerVersion('${serverIdJs}','v2')">Switch to v2</button>` +
+        '<button class="btn btn-outline" onclick="selectServer()">Servers</button></div>';
+    }
+    return '<span>This server does not answer like OpenCode v2. If it runs OpenCode v1, mark it as a v1 server.</span>' +
+      `<div class="btn-row"><button class="btn btn-default" onclick="setServerVersion('${serverIdJs}','v1')">Use as v1 Server</button>` +
+      '<button class="btn btn-outline" onclick="selectServer()">Servers</button></div>';
+  }
+
+  private renderStartHint(): string {
+    const command = this.getServerCommand();
+    return command
+      ? `<span class="hint">Start it with <code>${escapeAttr(command)}</code>, or use Start &amp; Connect in Servers.</span>`
+      : '';
   }
 
   private safeSendStateUpdate(options: { reloadIframe?: boolean } = {}): void {
@@ -1006,7 +1269,7 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
     }
 
     const state = await this.checkHealth();
-    if (state === 'connected' || state === 'auth-required') {
+    if (state === 'connected' || state === 'auth-required' || state === 'incompatible') {
       if (state === 'connected' && !this._proxyPort && !this._proxyBaseUrl) {
         const proxyReady = await this.startProxy();
         if (!proxyReady) {
@@ -1049,24 +1312,27 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
 
     try {
       const id = ++this._serverProcessId;
+      const serverId = this._activeServerId;
       this._serverProcess = spawn(cmd, args, {
         cwd: workspaceFolder,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
-      this._serverProcess.stdout?.on('data', (data: Buffer) => {
+      const onOutput = (data: Buffer) => {
         for (const line of data.toString().split('\n')) {
           const trimmed = line.trim();
-          if (trimmed) { this.log(`[server] ${trimmed}`); }
+          if (!trimmed) { continue; }
+          const password = parseServePassword(trimmed);
+          if (password) {
+            this.log('[server] server password (saved, not shown)');
+            void this.useServePassword(serverId, password);
+          } else {
+            this.log(`[server] ${trimmed}`);
+          }
         }
-      });
-
-      this._serverProcess.stderr?.on('data', (data: Buffer) => {
-        for (const line of data.toString().split('\n')) {
-          const trimmed = line.trim();
-          if (trimmed) { this.log(`[server] ${trimmed}`); }
-        }
-      });
+      };
+      this._serverProcess.stdout?.on('data', onOutput);
+      this._serverProcess.stderr?.on('data', onOutput);
 
       this._serverProcess.on('error', (err) => {
         if (id !== this._serverProcessId) { return; }
@@ -1085,6 +1351,18 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       this.log(`Failed to spawn server: ${err}`);
       this.cleanupServer();
     }
+  }
+
+  /**
+   * v2's `opencode serve` makes up a password unless OPENCODE_PASSWORD is set, and
+   * prints it. Saving it signs the panel in to the server it just started.
+   */
+  private async useServePassword(serverId: string, password: string): Promise<void> {
+    const server = this._servers.find(s => s.id === serverId);
+    if (!server || versionOf(server) !== 'v2') { return; }
+    server.paired = false;
+    await this.persistServers();
+    await this.saveServerPassword(serverId, password);
   }
 
   async stopServer(): Promise<void> {
@@ -1144,9 +1422,17 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       this._statusBarItem.tooltip = 'OpenCode server is reachable';
       this._statusBarItem.show();
     } else if (this._connectionState === 'auth-required') {
-      this._statusBarItem.text = '$(key) OpenCode: Password Required';
+      const v2 = versionOf(this.getActiveServer()) === 'v2';
+      this._statusBarItem.text = v2 ? '$(key) OpenCode: Pairing Required' : '$(key) OpenCode: Password Required';
       this._statusBarItem.backgroundColor = undefined;
-      this._statusBarItem.tooltip = 'OpenCode server requires a password — click to open panel';
+      this._statusBarItem.tooltip = v2
+        ? 'Run "opencode pair" on the server\'s computer and paste a link — click to open panel'
+        : 'OpenCode server requires a password — click to open panel';
+      this._statusBarItem.show();
+    } else if (this._connectionState === 'incompatible') {
+      this._statusBarItem.text = '$(warning) OpenCode: Wrong Server Version';
+      this._statusBarItem.backgroundColor = undefined;
+      this._statusBarItem.tooltip = 'The server is not the OpenCode version it is set up as — click to open panel';
       this._statusBarItem.show();
     } else {
       this._statusBarItem.text = '$(globe) OpenCode: Disconnected';
@@ -1185,17 +1471,60 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
   private async commitPendingChanges(serverId: string): Promise<void> {
     const pending = this._pendingChanges.get(serverId);
     if (!pending) return;
-    const server = this._servers.find(s => s.id === serverId);
+    let server = this._servers.find(s => s.id === serverId);
     if (!server) { this._pendingChanges.delete(serverId); return; }
+
+    // A pairing link sets the URL, version and secret together, so it goes first and
+    // anything it covers is dropped. A failed link stays pending for another try.
+    const link = typeof pending.pairingLink === 'string' ? pending.pairingLink.trim() : '';
+    delete pending.pairingLink;
+    if (link) {
+      if (!(await this.pairWithLink(serverId, link))) {
+        pending.pairingLink = link;
+        this.sendStateUpdate();
+        return;
+      }
+      if (Object.keys(pending).length === 0) {
+        this._pendingChanges.delete(serverId);
+        this.sendStateUpdate();
+        return;
+      }
+      // Saving the pairing reloads the server list from settings.
+      server = this._servers.find(s => s.id === serverId);
+      if (!server) { this._pendingChanges.delete(serverId); return; }
+    }
+
+    const reconnect = serverId === this._activeServerId
+      && (('url' in pending && pending.url !== server.url)
+        || ('serverVersion' in pending && pending.serverVersion !== versionOf(server)));
+    if ('serverVersion' in pending) {
+      server.serverVersion = pending.serverVersion === 'v1' ? 'v1' : 'v2';
+      server.serverCommand = commandForVersion(server.serverCommand, server.serverVersion);
+      if (server.serverVersion === 'v1') {
+        server.paired = false;
+      } else {
+        server.username = V2_USERNAME;
+        server.authEnabled = true;
+      }
+    }
     if ('password' in pending) {
+      // A typed password replaces any pairing session.
+      server.paired = false;
       await this.saveServerPassword(serverId, pending.password || '');
     }
     for (const key of Object.keys(pending)) {
-      if (key === 'password') continue;
+      if (key === 'password' || key === 'serverVersion') { continue; }
       (server as any)[key] = pending[key];
     }
     this._pendingChanges.delete(serverId);
     await this.persistServers();
+    if (reconnect) {
+      this.loadCredentialsForActive();
+      this.prepareWorkspaceLaunch(true);
+      await this.stopProxy();
+      await this.recheckConnection({ showChecking: true });
+      return;
+    }
     this.sendStateUpdate();
   }
 
@@ -1209,12 +1538,22 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
     const url = this.getHealthUrl();
     if (!url) { return 'disconnected'; }
 
+    if (versionOf(this.getActiveServer()) === 'v2') {
+      const state = await checkV2Health(this.getConfiguredUrl(), this._cachedPassword, HEALTH_CHECK_TIMEOUT_MS);
+      this.log(`Health check (v2): ${state}`);
+      return state;
+    }
+
     try {
       const resp = await fetch(url, {
         signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS),
         method: 'HEAD',
       });
       this.log(`Health check (no auth): ${resp.status}`);
+      if (resp.ok && looksLikeV2HealthResponse(resp.headers.get('content-type'))) {
+        this.log('Health check: the server answered like OpenCode v2');
+        return 'incompatible';
+      }
       if (resp.ok) { return 'connected'; }
 
       if (resp.status === 401 && this._cachedPassword) {
@@ -1316,10 +1655,10 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       if (gen === this._serverGeneration) {
         this.sendStateUpdate();
       }
-    } else if (state === 'auth-required') {
+    } else if (state === 'auth-required' || state === 'incompatible') {
       this._consecutiveHealthFailures = 0;
       this._consecutiveAuthRequired++;
-      if (this._consecutiveAuthRequired < 2) {
+      if (state === 'auth-required' && this._consecutiveAuthRequired < 2) {
         return;
       }
       this._consecutiveAuthRequired = 0;
@@ -1401,7 +1740,7 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       if (this._disposed || gen !== this._serverGeneration) { return; }
       const state = await this.checkHealth();
       if (gen !== this._serverGeneration) { return; }
-      if (state === 'connected' || state === 'auth-required') {
+      if (state === 'connected' || state === 'auth-required' || state === 'incompatible') {
         if (state === 'connected' && !this._proxyPort && !this._proxyBaseUrl) {
           const proxyReady = await this.startProxy();
           if (gen !== this._serverGeneration || !proxyReady) {
@@ -1442,7 +1781,7 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
     if (isActive) {
       if (this._connectionState === 'connected') statusClass += ' connected';
       else if (this._connectionState === 'checking' || this._connectionState === 'starting') statusClass += ' pulse';
-      else if (this._connectionState === 'auth-required') statusClass += ' auth';
+      else if (this._connectionState === 'auth-required' || this._connectionState === 'incompatible') statusClass += ' auth';
       else statusClass += ' disconnected';
     } else {
       const s = this._serverStatuses.get(server.id) || 'unknown';
@@ -1476,35 +1815,79 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       footerLeft = `<button class="btn btn-ghost btn-xs" onclick="setDefaultServer('${serverIdJs}')">Set Default</button>`;
     }
 
+    const pencilSvg = '<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true" style="pointer-events:none;display:block"><path d="M13.23 1h-1.46L3.52 9.25l-.16.22L1 13.59 2.41 15l4.12-2.36.22-.16L15 4.23V2.77L13.23 1zM2.41 13.59l1.51-3 1.45 1.45-2.96 1.55zm3.83-2.06L4.47 9.76l8-8 1.77 1.77-8 8z"/></svg>';
     const trashSvg = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" style="pointer-events:none;display:block"><path d="M6.5 1.5H5V3h6V1.5H9.5L9 1H7L6.5 1.5zM3 4v1h1v9.5c0 .3.2.5.5.5h7c.3 0 .5-.2.5-.5V5h1V4H3zm2 1h6v9H5V5z"/></svg>';
     const saveSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" style="pointer-events:none;display:block"><path fill-rule="evenodd" clip-rule="evenodd" d="M18.1716 1C18.702 1 19.2107 1.21071 19.5858 1.58579L22.4142 4.41421C22.7893 4.78929 23 5.29799 23 5.82843V20C23 21.6569 21.6569 23 20 23H4C2.34315 23 1 21.6569 1 20V4C1 2.34315 2.34315 1 4 1H18.1716ZM4 3C3.44772 3 3 3.44772 3 4V20C3 20.5523 3.44772 21 4 21L5 21L5 15C5 13.3431 6.34315 12 8 12L16 12C17.6569 12 19 13.3431 19 15V21H20C20.5523 21 21 20.5523 21 20V6.82843C21 6.29799 20.7893 5.78929 20.4142 5.41421L18.5858 3.58579C18.2107 3.21071 17.702 3 17.1716 3H17V5C17 6.65685 15.6569 8 14 8H10C8.34315 8 7 6.65685 7 5V3H4ZM17 21V15C17 14.4477 16.5523 14 16 14L8 14C7.44772 14 7 14.4477 7 15L7 21L17 21ZM9 3H15V5C15 5.55228 14.5523 6 14 6H10C9.44772 6 9 5.55228 9 5V3Z"/></svg>';
+    // One button finishes editing: it saves whatever changed, then closes the card.
     const saveBtn = hasPending
-      ? `<span class="btn btn-default btn-xs" onclick="commitServerChanges('${serverIdJs}')" title="Save changes" role="button" tabindex="0" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px">SAVE ${saveSvg}</span>`
-      : '';
+      ? `<button class="btn btn-default btn-xs" onclick="saveServer('${serverIdJs}')" title="Save changes and close">Save ${saveSvg}</button>`
+      : `<button class="btn btn-outline btn-xs" onclick="saveServer('${serverIdJs}')" title="Close">Done</button>`;
+
+    const version: ServerVersion = pending?.serverVersion === 'v1' || pending?.serverVersion === 'v2'
+      ? pending.serverVersion
+      : versionOf(server);
+    const isV2 = version === 'v2';
+    const paired = isV2 && !!server.paired && hasPassword && !(pending && 'password' in pending);
+    const envName = isV2 && process.env.OPENCODE_PASSWORD ? 'OPENCODE_PASSWORD' : 'OPENCODE_SERVER_PASSWORD';
 
     const userPlaceholder = (usingEnv && !server.username) ? '[Using opencode]' : 'Username';
-    const passPlaceholder = usingEnv ? '[Using OPENCODE_SERVER_PASSWORD]' : hasPassword ? '••••••••' : 'Password';
-    const authFieldsStyle = authEnabled ? '' : ' style="display:none"';
+    const passPlaceholder = usingEnv ? `[Using ${envName}]`
+      : paired ? 'Paired (or type a server password)'
+      : hasPassword ? '••••••••'
+      : isV2 ? 'Server password (optional)' : 'Password';
+    const passField = `<input class="input input-sm" id="pass-${serverIdAttr}" type="password" placeholder="${escapeAttr(passPlaceholder)}" onchange="pendingChange('${serverIdJs}','password',this.value)">`;
 
-    return `<div class="card" data-id="${serverIdAttr}">
-      <div class="card-header">
-        <div class="card-title">
-          <input class="input-title" type="text" value="${escapeAttr(label)}" onchange="pendingChange('${serverIdJs}','label',this.value)" placeholder="Server name" spellcheck="false">
-          ${isActive ? `<span class="${statusClass}"></span>` : ''}
-        </div>
-        <div class="card-description">${urlValue}</div>
-        <div class="card-action">${isActive ? action : `<span class="${statusClass}"></span> ${action}`}</div>
-      </div>
-      <div class="card-content">
-        <input class="input" type="text" value="${urlValue}" onchange="pendingChange('${serverIdJs}','url',this.value)" placeholder="http://localhost:4096">
-        <div class="field-row"${authFieldsStyle}>
+    // v2 always signs in, as user "opencode", ideally through a pairing link.
+    const authHtml = isV2 ? `
+        <input class="input input-sm" id="link-${serverIdAttr}" type="text" value="${escapeAttr(pending?.pairingLink ?? '')}" placeholder="Pairing link from &quot;opencode pair&quot;" spellcheck="false" onchange="pendingChange('${serverIdJs}','pairingLink',this.value)">
+        <span class="hint">${paired
+          ? 'Paired. To pair again, paste a new link.'
+          : 'On the server, run <code>opencode pair</code> and paste a link here (it lasts 5 minutes), or enter the server password.'}</span>
+        <div class="field-row">${passField}</div>`
+      : `
+        <div class="field-row"${authEnabled ? '' : ' style="display:none"'}>
           <input class="input input-sm" id="user-${serverIdAttr}" type="text" placeholder="${escapeAttr(userPlaceholder)}" value="${escapeAttr(serverUsername)}" onchange="pendingChange('${serverIdJs}','username',this.value)">
-          <input class="input input-sm" id="pass-${serverIdAttr}" type="password" placeholder="${escapeAttr(passPlaceholder)}" onchange="pendingChange('${serverIdJs}','password',this.value)">
-        </div>
-        <div class="toggle-row">
+          ${passField}
+        </div>`;
+    const authToggle = isV2 ? '' : `
           <label class="switch-label">
             <input type="checkbox" class="switch-input" ${authEnabled ? 'checked' : ''} onchange="pendingChange('${serverIdJs}','authEnabled',this.checked)">
             <span>authentication</span>
+          </label>`;
+    const versionBadge = isV2 ? (paired ? ' <span class="badge badge-outline">paired</span>' : '') : ' <span class="badge badge-outline">v1</span>';
+    const expanded = this._expandedServerId === server.id;
+    // Closing a card keeps its unsaved edits, so say they are there.
+    const unsavedBadge = hasPending && !expanded ? ' <span class="badge badge-unsaved">unsaved</span>' : '';
+    const editButton = `<button class="btn btn-ghost btn-xs btn-edit${expanded ? ' pressed' : ''}" onclick="editServer('${serverIdJs}')" title="${expanded ? 'Close' : 'Edit server'}" aria-expanded="${expanded}">${pencilSvg}<span>${expanded ? 'Close' : 'Edit'}</span></button>`;
+    const title = expanded
+      ? `<label class="title-edit" title="Rename server">
+            <input class="input-title" type="text" value="${escapeAttr(label)}" onchange="pendingChange('${serverIdJs}','label',this.value)" placeholder="Server name" aria-label="Server name" spellcheck="false">
+            ${pencilSvg}
+          </label>`
+      : `<span class="card-name">${escapeAttr(label || 'Unnamed server')}</span>`;
+    const header = `<div class="card-header">
+        <div class="card-title">
+          ${title}
+          ${isActive ? `<span class="${statusClass}"></span>` : ''}
+        </div>
+        <div class="card-description">${urlValue}${versionBadge}${unsavedBadge}</div>
+        <div class="card-action">${isActive ? action : `<span class="${statusClass}"></span> ${action}`}${editButton}</div>
+      </div>`;
+
+    if (!expanded) {
+      return `<div class="card card-collapsed" data-id="${serverIdAttr}">
+      ${header}
+    </div>`;
+    }
+
+    return `<div class="card card-expanded" data-id="${serverIdAttr}">
+      ${header}
+      <div class="card-content">
+        <input class="input" type="text" value="${urlValue}" onchange="pendingChange('${serverIdJs}','url',this.value)" placeholder="${isV2 ? 'Filled in by the pairing link' : 'http://localhost:4096'}">${authHtml}
+        <div class="toggle-row">${authToggle}
+          <label class="switch-label">
+            <input type="checkbox" class="switch-input" ${isV2 ? '' : 'checked'} onchange="pendingChange('${serverIdJs}','serverVersion',this.checked ? 'v1' : 'v2')">
+            <span>OpenCode v1</span>
           </label>
           <label class="switch-label">
             <input type="checkbox" class="switch-input" ${isWsl ? 'checked' : ''} onchange="pendingChange('${serverIdJs}','isWsl',this.checked)">
@@ -1626,6 +2009,13 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
     .overlay.hidden { display:none; }
     .overlay .lock-icon { font-size:32px; }
     .overlay code { font-size:12px; opacity:.8; }
+    .overlay > span, .overlay .hint { text-align:center; max-width:360px; }
+    .overlay .steps { max-width:360px; padding-left:20px; line-height:1.6; }
+    .hint { font-size:11px; color:var(--muted-foreground); line-height:1.4; }
+    .hint code, .steps code {
+      font-family:var(--vscode-editor-font-family,monospace); font-size:11px;
+      padding:1px 4px; border-radius:4px; background:var(--muted); opacity:1;
+    }
     .overlay .btn-row { display:flex; gap:8px; margin-top:4px; }
     .overlay .oc-icon {
       display:flex; align-items:center; justify-content:center; opacity:.5;
@@ -1642,6 +2032,9 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       width:100%; height:100%; overflow-y:auto; padding:12px;
       display:flex; flex-direction:column; gap:8px;
     }
+    /* Cards hide their overflow, which lets a flex column squash them to fit the
+       panel and cut off their fields and footer. Scroll the list instead. */
+    .server-selector > * { flex-shrink:0; }
 
     .card {
       display:flex; flex-direction:column; gap:12px;
@@ -1654,10 +2047,10 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
       display:grid; gap:4px; padding:0 12px;
       align-items:start; grid-auto-rows:min-content;
     }
-    .card-header:has(.card-title) { grid-template-columns:1fr auto; }
+    .card-header:has(.card-title) { grid-template-columns:minmax(0,1fr) auto; }
     .card-title {
       font-size:13px; font-weight:500; line-height:1.3;
-      display:flex; align-items:center; gap:6px;
+      display:flex; align-items:center; gap:6px; min-width:0;
     }
     .card-title .status-dot { margin-top:4px; }
     .card-description {
@@ -1745,11 +2138,30 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
     .input::placeholder { color:var(--muted-foreground); opacity:1; }
     .input-sm { height:28px; padding:2px 8px; font-size:12px; border-radius:6px; }
     .input-title {
-      width:100%; font-size:13px; font-weight:500; line-height:1.3;
+      field-sizing:content; min-width:6ch; max-width:100%; font-size:13px; font-weight:500; line-height:1.3;
       background:transparent; border:none; color:var(--card-foreground);
       font-family:var(--vscode-font-family,sans-serif); outline:none; padding:0; margin:0;
     }
     .input-title::placeholder { color:var(--muted-foreground); opacity:.5; }
+    .card-name {
+      min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    }
+    .card-collapsed { gap:0; }
+    .card-collapsed .card-action { align-self:center; }
+    .card-expanded { border-color:var(--ring); }
+    .btn-edit { gap:4px; padding:0 6px; }
+    .btn-edit.pressed { background:var(--muted); }
+    .badge-unsaved {
+      height:16px; padding:0 6px; margin-left:4px; font-size:10px;
+      background:transparent; color:#e5c07b; border-color:#e5c07b;
+    }
+    .title-edit {
+      display:inline-flex; align-items:center; gap:5px; min-width:0; max-width:100%;
+      cursor:text; padding:1px 0; border-bottom:1px dashed var(--border);
+    }
+    .title-edit:hover, .title-edit:focus-within { border-bottom-color:var(--ring); }
+    .title-edit svg { flex-shrink:0; opacity:.5; }
+    .title-edit:hover svg, .title-edit:focus-within svg { opacity:.9; }
     .field-row { display:flex; gap:4px; }
     .field-row > .input { flex:1; min-width:0; }
 
@@ -1874,6 +2286,32 @@ export class OpenCodePanel implements vscode.WebviewViewProvider {
 
     function setPassword() {
       vscode.postMessage({ type: 'setPassword' });
+    }
+
+    function pairServer(serverId) {
+      vscode.postMessage({ type: 'pairServer', serverId });
+    }
+
+    function saveServer(serverId) {
+      // Leaving a field first sends its edit, so the save includes it.
+      const active = document.activeElement;
+      if (active && active !== document.body && typeof active.blur === 'function') {
+        active.blur();
+      }
+      vscode.postMessage({ type: 'saveServer', serverId });
+    }
+
+    function editServer(serverId) {
+      // Leaving a field first sends its edit, before the card it is in closes.
+      const active = document.activeElement;
+      if (active && active !== document.body && typeof active.blur === 'function') {
+        active.blur();
+      }
+      vscode.postMessage({ type: 'editServer', serverId });
+    }
+
+    function setServerVersion(serverId, version) {
+      vscode.postMessage({ type: 'setServerVersion', serverId, version });
     }
 
     function refresh() {

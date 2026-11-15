@@ -5,7 +5,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as crypto from 'crypto';
 import type * as net from 'net';
-import { OPENCODE_PROJECT_BOOTSTRAP_SCRIPT } from './OpenCodeProjectBootstrap';
+import { OPENCODE_PROJECT_BOOTSTRAP_SCRIPT, OPENCODE_V2_WORKSPACE_SCRIPT } from './OpenCodeProjectBootstrap';
 
 const BLOCKED_HEADERS = new Set([
   'content-security-policy',
@@ -20,7 +20,7 @@ const PORT_MIN = 4097;
 const PORT_MAX = 5002;
 // Changing proxy semantics requires a distinct shared-proxy key so an updated
 // extension never reconnects to an older VS Code process still hosting it.
-const PROXY_FEATURE_KEY = 'web-sidebar-injection-v6';
+const PROXY_FEATURE_KEY = 'web-sidebar-injection-v7';
 
 const LOCK_DIR = path.join(STATE_DIR, 'proxy-state.lock');
 const LOCK_STALE_MS = 5000;
@@ -460,7 +460,9 @@ function injectWebSidebarScript(html: string): string {
     return html;
   }
 
+  // Each bootstrap only acts on its own version's workspace URL, so both can ride along.
   const injectedScripts = OPENCODE_PROJECT_BOOTSTRAP_SCRIPT
+    + OPENCODE_V2_WORKSPACE_SCRIPT
     + WEBSIDEBAR_URL_TRACKER
     + WEBSIDEBAR_FOCUS_GUARD_SCRIPT
     + WEBSIDEBAR_MOBILE_COMPOSER_FIX_SCRIPT;

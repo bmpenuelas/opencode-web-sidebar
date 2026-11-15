@@ -11,8 +11,20 @@ export function encodeOpenCodeRouteSegment(value: string): string {
     .replace(/=+$/, '');
 }
 
-export function getWorkspaceSessionPath(workspaceFolder: string): string {
-  return workspaceFolder ? `/${encodeOpenCodeRouteSegment(workspaceFolder)}/session` : '';
+/** The query parameter the injected v2 bootstrap reads the workspace folder from. */
+export const V2_WORKSPACE_PARAM = 'ocWorkspace';
+
+/**
+ * v1 opens a folder through its `/:dir/session` route. v2 has no such route (it
+ * fails with "Unrecognised route!"), so the folder rides on the home URL and the
+ * injected bootstrap turns it into a project and a new draft.
+ */
+export function getWorkspaceSessionPath(workspaceFolder: string, version: 'v1' | 'v2' = 'v1'): string {
+  if (!workspaceFolder) {
+    return '';
+  }
+  const segment = encodeOpenCodeRouteSegment(workspaceFolder);
+  return version === 'v2' ? `/?${V2_WORKSPACE_PARAM}=${segment}` : `/${segment}/session`;
 }
 
 export function decideTrackedIframePath(
@@ -35,7 +47,20 @@ export function decideTrackedIframePath(
   if (isNewSessionDraftPath(path) || isConcreteSessionPath(path)) {
     return { accept: true, completesWorkspaceLaunch: true };
   }
+  // v2 shows its home page while the bootstrap prepares the draft. Sending it back to
+  // the launch URL then would start the bootstrap over, so let it be.
+  if (isV2LaunchPath(workspaceLaunchPath) && new URL(path, 'http://opencode.local').pathname === '/') {
+    return { accept: true, completesWorkspaceLaunch: false };
+  }
   return { accept: false, completesWorkspaceLaunch: false };
+}
+
+function isV2LaunchPath(value: string): boolean {
+  if (!value) {
+    return false;
+  }
+  const url = new URL(value, 'http://opencode.local');
+  return url.pathname === '/' && url.searchParams.has(V2_WORKSPACE_PARAM);
 }
 
 function isRelativeAppPath(value: string): boolean {
