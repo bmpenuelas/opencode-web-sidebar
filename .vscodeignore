@@ -10,3 +10,5 @@ src/**
 out/**/*.test.js
 **/.vscode-test.*
 node_modules/**
+reusable-dev-scripts.config.mjs
+.rds/**

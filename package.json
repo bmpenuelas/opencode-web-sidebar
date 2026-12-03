@@ -259,9 +259,10 @@
     "lint": "eslint src",
     "pretest": "npm run compile && npm run lint",
     "test": "node --test out/WorkspaceNavigation.test.js out/OpenCodeProjectBootstrap.test.js out/Pairing.test.js",
-    "publish:marketplace": "vsce package && vsce publish",
-    "publish:openvsx": "bash -c \"read -p 'Enter packaged filename: ' filename && read -sp 'Enter openvsx token: ' token && echo && npx ovsx publish \\\"$filename\\\" -p \\\"$token\\\"\"",
-    "publish": "npm version minor --no-git-tag-version && npm run publish:marketplace && npm run publish:openvsx"
+    "package": "rds vscode package",
+    "publish:marketplace": "rds vscode publish --registry marketplace",
+    "publish:openvsx": "rds vscode publish --registry openvsx",
+    "publish": "rds vscode publish --bump minor"
   },
   "devDependencies": {
     "@types/node": "^22.19.19",
@@ -270,6 +271,8 @@
     "@vscode/test-electron": "^2.5.2",
     "@vscode/vsce": "^3.9.1",
     "eslint": "^9.39.3",
+    "ovsx": "1.4.0",
+    "reusable-dev-scripts": "0.13.0",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.56.1"
   }
